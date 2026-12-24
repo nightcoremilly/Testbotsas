@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#140c26;--card:#22163d;--fg:#f4efff;--hint:#a795cc;--acc:#8b5cf6;--line:#3a2766;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:linear-gradient(180deg,#2a1457,var(--bg) 320px) fixed var(--bg);color:var(--fg);font:15px system-ui,sans-serif;padding:14px 14px calc(84px + env(safe-area-inset-bottom))}
+b{display:block;margin:6px 0}small{color:var(--hint);display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:12px 14px;margin-bottom:10px;overflow-wrap:anywhere;white-space:pre-line}
+button{background:linear-gradient(135deg,#a78bfa,#7c3aed);color:#fff;border:0;border-radius:14px;padding:11px 14px;font:inherit;font-weight:600}
+button:active{transform:scale(.97)}button:disabled{opacity:.5}
+.ghost{background:var(--card);border:1px solid var(--line)}
+.wide{width:100%;margin:6px 0}.row{display:flex;gap:6px;margin:6px 0}.row button{flex:1}
+input,select{flex:1;width:100%;min-width:0;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:14px;padding:11px;font:inherit;margin:4px 0}
+.bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:6px;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--line)}
+.bar:empty{display:none}.bar button{flex:1}.bar .s{flex:0}
+.msg{max-width:80%;width:fit-content;white-space:pre-wrap}
+.mine{margin-left:auto;background:var(--acc);border-color:var(--acc)}
+.mine small{color:#e9ddff}.msg small{font-size:11px;text-align:right}
+.stars button{background:none;color:#fbbf24;font-size:30px;padding:4px}
+video,audio{display:block;width:240px;max-width:100%}
+</style>
+</head>
+<body>
+<div id="view"></div>
+<div class="bar" id="bar"></div>
+<script>
+const tg = window.Telegram.WebApp; tg.ready(); tg.expand();
+try { tg.setHeaderColor('#2a1457'); tg.setBackgroundColor('#140c26'); } catch (e) {}
+let filter = 'open';
+const view = document.getElementById('view'), bar = document.getElementById('bar');
+let tab = 'chats', chat = null, me = 0, isAdmin = false, last = 0, seen = '', busy = false, navId = 0;
+
+// весь пользовательский текст идёт через textContent, поэтому XSS не пролезет
+function el(tag, cls, text, click) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  if (click) e.onclick = click;
+  return e;
+}
+async function api(action, body = {}) {
+  const r = await fetch('/api/' + action, {method: 'POST', body: JSON.stringify(body),
+    headers: {'Content-Type': 'application/json', 'X-Init-Data': tg.initData}});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || 'Ошибка сервера ' + r.status);
+  return data;
+}
+const safe = fn => async event => {
+  const b = event?.currentTarget?.tagName === 'BUTTON' ? event.currentTarget : null;
+  if (b?.disabled) return;
+  if (b) b.disabled = true;
+  try { await fn(); }
+  catch (e) {
+    const text = String(e.message || 'Что-то пошло не так').slice(0, 250);
+    try { tg.showAlert(text); } catch (x) { console.error(text, x); }
+  }
+  finally { if (b) b.disabled = false; }
+};
+const status = {waiting: '⏳ ждёт админа', active: '🟢 активен', closed: '⚪ завершён'};
+
+function nav() {
+  const items = [['chats', '💬 Чаты'], ['profile', '👤 Профиль']];
+  if (isAdmin) items.push(['admin', '🛠 Админка']);
+  bar.replaceChildren(...items.map(([k, t]) => el('button', '', (tab === k ? '• ' : '') + t, safe(() => go(k)))));
+}
+
+async function go(name) {
+  stopRecording(); tab = name; chat = null; seen = ''; tg.BackButton.hide();
+  const n = ++navId;
+  const s = await api('state');
+  if (n !== navId) return;  // пока грузилось, открыли другой экран
+  me = s.me.id; isAdmin = s.admin; nav();
+  view.replaceChildren();
+  if (!s.me.birth) { tab = 'register'; bar.replaceChildren(); return register(s.me); }
+  if (tab === 'chats') list(s);
+  if (tab === 'profile') profile(s.me);
+  if (tab === 'admin') await admin();
+}
+
+function list(s) {
+  seen = JSON.stringify(s.chats);
+  const toggle = (k, t) => el('button', filter === k ? '' : 'ghost', t, () => { filter = k; list(s); });
+  const row = el('div', 'row'); row.append(toggle('open', 'Активные'), toggle('closed', 'История'));
+  view.replaceChildren(el('button', 'wide', '➕ Новый чат', () => pick(s)), row);
+  const shown = s.chats.filter(c => (c.status === 'closed') === (filter === 'closed'));
+  if (!shown.length) view.append(el('small', '', 'Здесь пока пусто'));
+  for (const c of shown) {
+    const card = el('div', 'card', undefined, safe(() => open(c.id)));
+    const who = !s.admin || c.user_id === me ? c.admin_name || 'Любой админ'
+      : c.name + (c.status === 'waiting' && c.admin_name ? ' → ' + c.admin_name : '');
+    card.append(el('b', '', `💜 ${who}`),
+      el('small', '', `${status[c.status]} · ${c.created} UTC`),
+      el('small', '', (c.last || '').slice(0, 60)));
+    view.append(card);
+  }
+}
+
+function pick(s) {
+  navId++; tab = 'pick'; tg.BackButton.show();
+  const start = admin => safe(async () => open((await api('new', {admin})).id));
+  view.replaceChildren(el('b', '', 'С кем хочешь пообщаться?'), el('button', 'wide', '⚡ Любой свободный', start(null)));
+  for (const a of s.admins) {
+    const card = el('div', 'card');
+    card.append(el('b', '', `💜 ${a.name}`), el('small', '', a.n ? `★ ${a.avg} · отзывов: ${a.n}` : 'Пока без отзывов'));
+    for (const r of a.reviews) card.append(el('small', '', `${'★'.repeat(r.stars)} ${r.text}`));
+    card.append(el('button', 'wide', 'Написать', start(a.key)));
+    view.append(card);
+  }
+}
+
+function register(u) {
+  const nick = el('input'); nick.placeholder = 'Имя или псевдоним'; nick.maxLength = 32; nick.value = u.nick || '';
+  const gender = el('select');
+  for (const g of ['Мужской', 'Женский', 'Не указывать']) gender.append(el('option', '', g));
+  gender.value = u.gender || 'Не указывать';
+  const birth = el('input'); birth.type = 'date'; birth.value = u.birth || '';
+  view.replaceChildren(el('b', '', u.birth ? '✏️ Анкета' : '👋 Регистрация'),
+    el('small', '', isAdmin ? 'Твоё имя увидят пользователи' : 'Имя увидят админы'), nick, gender,
+    el('small', '', 'Дата рождения'), birth,
+    el('button', 'wide', 'Сохранить', safe(async () => {
+      await api('register', {nick: nick.value, gender: gender.value, birth: birth.value});
+      tg.HapticFeedback?.notificationOccurred('success');
+      await go(u.birth ? 'profile' : 'chats');
+    })));
+}
+
+async function open(id) {
+  navId++; chat = id; last = 0; seen = '';
+  tg.BackButton.show();
+  view.replaceChildren(el('div'), el('div'));
+  bar.replaceChildren();
+  await refresh();
+}
+
+async function refresh() {
+  const id = chat, n = navId, data = await api('chat', {id, after: last});
+  if (id !== chat || n !== navId) return;
+  const [box, extra] = view.children, c = data.chat;
+  for (const m of data.messages) {
+    if (m.id <= last) continue;
+    last = m.id;
+    const bubble = el('div', 'card msg' + (m.sender === me ? ' mine' : ''), m.text);
+    if (m.file) attach(bubble, m);
+    bubble.append(el('small', '', new Date(m.created.replace(' ', 'T') + 'Z').toLocaleString('ru', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'})));
+    box.append(bubble);
+  }
+  if (data.messages.length) scrollTo(0, document.body.scrollHeight);
+  const state = c.status + c.admin_id + JSON.stringify(data.review);
+  if (state === seen) return;
+  seen = state;
+  extra.replaceChildren(el('small', '', `${me === c.user_id ? c.admin_name || 'Любой админ' : c.name} · ${status[c.status]}`));
+  stopRecording(); bar.replaceChildren();
+  const member = me === c.user_id || me === c.admin_id;
+  if (c.status === 'waiting' && isAdmin && me !== c.user_id)
+    bar.append(el('button', '', '✅ Взять чат', safe(async () => { await api('take', {id}); await refresh(); })));
+  if (c.status !== 'closed' && member) {
+    extra.append(el('button', 'wide', 'Завершить чат', () => tg.showConfirm('Завершить чат?',
+      ok => ok && safe(async () => { await api('close', {id}); await refresh(); })())));
+    if (c.status === 'active') composer(id);
+  }
+  if (c.status === 'closed') {
+    if (data.review) extra.append(el('div', 'card', `Отзыв: ${'★'.repeat(data.review.stars)} ${data.review.text}`));
+    else if (me === c.user_id && c.admin_id) reviewForm(id, extra, c.admin_name);
+  }
+}
+
+function composer(id) {
+  const input = el('input'); input.placeholder = 'Сообщение'; input.maxLength = 4000;
+  const send = safe(async () => {
+    const text = input.value.trim();
+    if (!text || busy) return;
+    busy = true;
+    try { await api('send', {id, text}); input.value = ''; await refresh(); }
+    finally { busy = false; }
+  });
+  input.onkeydown = e => { if (e.key === 'Enter') send(); };
+  const file = el('input'); file.type = 'file'; file.accept = 'video/*,audio/*'; file.hidden = true;
+  file.onchange = safe(async () => {
+    const f = file.files[0]; file.value = '';
+    if (f) await upload(id, f);
+  });
+  const mic = el('button', 's', '🎤', safe(async () => {
+    if (recorder) return recorder.state === 'recording' && recorder.stop();
+    if (!navigator.mediaDevices || !window.MediaRecorder)
+      throw new Error('Запись не поддерживается, прикрепи аудио через 📎');
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true})
+      .catch(() => { throw new Error('Нет доступа к микрофону, прикрепи аудио через 📎'); });
+    if (chat !== id || recorder || !mic.isConnected) return stream.getTracks().forEach(t => t.stop());
+    const rec = new MediaRecorder(stream), parts = [];
+    rec.ondataavailable = e => parts.push(e.data);
+    rec.onstop = safe(async () => {
+      stream.getTracks().forEach(t => t.stop());
+      if (recorder === rec) recorder = null;
+      mic.textContent = '🎤';
+      if (!rec.cancelled) await upload(id, new Blob(parts, {type: (rec.mimeType || 'audio/webm').replace('video/', 'audio/')}));
+    });
+    recorder = rec; rec.start(); mic.textContent = '⏹';
+  }));
+  bar.append(el('button', 's', '📎', () => file.click()), file, input, mic, el('button', 's', '➤', send));
+}
+
+let recorder = null;
+function stopRecording() {
+  if (!recorder) return;
+  recorder.cancelled = true;
+  if (recorder.state === 'recording') recorder.stop();
+  recorder = null;
+}
+
+async function upload(id, blob) {
+  if (blob.size > 50 * 1024 * 1024) throw new Error('Файл больше 50 МБ');
+  tg.MainButton.setText('Отправка...').show();
+  try {
+    const r = await fetch('/api/upload/' + id, {method: 'POST', body: blob,
+      headers: {'Content-Type': blob.type, 'X-Init-Data': tg.initData}});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Не удалось отправить');
+    if (chat === id) await refresh();
+  } finally { tg.MainButton.hide(); }
+}
+
+// файл грузится по нажатию, чтобы не жрать трафик и проверять доступ
+function attach(bubble, m) {
+  const button = el('button', 'wide', '▶ Загрузить', safe(async () => {
+    const r = await fetch('/api/media/' + m.id, {headers: {'X-Init-Data': tg.initData}});
+    if (!r.ok) throw new Error('Файл недоступен');
+    const player = el(m.mime.startsWith('video/') ? 'video' : 'audio');
+    player.controls = true; player.playsInline = true;
+    player.src = URL.createObjectURL(await r.blob());
+    button.replaceWith(player);
+  }));
+  bubble.append(button);
+}
+
+function reviewForm(id, parent, name) {
+  const card = el('div', 'card'), stars = el('div', 'stars'), input = el('input');
+  input.placeholder = 'Комментарий (необязательно)'; input.maxLength = 1000;
+  let value = 5;
+  const buttons = [1, 2, 3, 4, 5].map(n => el('button', '', '★', () => paint(n)));
+  function paint(n) { value = n; buttons.forEach((b, i) => b.textContent = i < n ? '★' : '☆'); }
+  stars.append(...buttons);
+  card.append(el('b', '', `Как тебе ${name}?`), el('small', '', 'Отзыв увидят другие пользователи'), stars, input,
+    el('button', 'wide', 'Отправить отзыв', safe(async () => {
+      await api('review', {id, stars: value, text: input.value});
+      await refresh();
+    })));
+  parent.append(card);
+}
+
+function profile(u) {
+  view.append(el('div', 'card', `💜 ${u.nick}\n${u.gender} · ${u.birth}\nID: ${u.id}`),
+    el('button', 'wide ghost', '✏️ Изменить анкету', () => register(u)),
+    el('div', 'card', `Диалогов: ${u.dialogs} · Отправлено: ${u.sent} · Получено: ${u.received}`),
+    el('small', '', `В боте с ${u.created} UTC`));
+  const input = el('input'); input.placeholder = 'Промокод';
+  const result = el('div');
+  view.append(input, el('button', 'wide', '🎟 Активировать', safe(async () => {
+    const {text} = await api('promo', {code: input.value});
+    const card = el('div', 'card', text);
+    const link = text.match(/https:\/\/t\.me\/\S+/);
+    if (link) card.append(el('button', 'wide', 'Открыть канал', () => tg.openTelegramLink(link[0])));
+    result.replaceChildren(card);
+  })), result);
+}
+
+async function admin() {
+  const n = navId, a = await api('admin');
+  if (n !== navId) return;
+  view.replaceChildren(el('b', '', 'Рейтинг админов'));
+  for (const r of a.ratings)
+    view.append(el('div', 'card', `${r.nick || r.name || r.admin_id}: ★ ${r.avg} (${r.n})`));
+  view.append(el('b', '', 'Отзывы'));
+  for (const r of a.reviews)
+    view.append(el('div', 'card', `Чат #${r.dialog_id} ${'★'.repeat(r.stars)} ${r.text}`));
+  view.append(el('b', '', `Пользователи: ${a.users.length}`));
+  for (const u of a.users) {
+    const card = el('div', 'card', `${u.nick || u.name} ${u.username ? '@' + u.username : ''} · ${u.id}\n${u.gender || '—'} · ${u.birth || '—'} · сообщений: ${u.sent}`);
+    card.append(el('button', 'wide', u.banned ? 'Разбанить' : 'Забанить',
+      safe(async () => { await api('ban', {id: u.id}); await admin(); })));
+    view.append(card);
+  }
+}
+
+tg.BackButton.onClick(safe(() => go('chats')));
+setInterval(async () => {
+  if (document.hidden || busy) return;
+  try {
+    if (chat) await refresh();
+    else if (tab === 'chats') {
+      const s = await api('state');
+      if (tab === 'chats' && !chat && JSON.stringify(s.chats) !== seen) list(s);
+    }
+  } catch (e) { /* сеть моргнула, повторим */ }
+}, 3000);
+safe(() => go('chats'))();
+</script>
+</body>
+</html>
